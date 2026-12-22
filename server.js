@@ -80,9 +80,15 @@ const state = {
         random: [],
         dev: []
     },
+    // Map of dmId ("socketA:socketB" sorted) -> Array of Message objects
+    directMessages: {},
     // Map of socketId -> User object
     onlineUsers: new Map()
 };
+
+function getDmId(socketIdA, socketIdB) {
+    return [socketIdA, socketIdB].sort().join(':');
+}
 
 // ==========================================
 // REST API Endpoints
@@ -277,6 +283,59 @@ io.on('connection', (socket) => {
             user: { id: user.id, username: user.username },
             isTyping: false
         });
+    });
+
+    // 4b. Private Messaging (Direct Messages)
+    socket.on('dm:history', ({ targetSocketId }) => {
+        const sender = state.onlineUsers.get(socket.id);
+        if (!sender || !targetSocketId) return;
+
+        const dmId = getDmId(socket.id, targetSocketId);
+        socket.emit('dm:history', {
+            targetSocketId,
+            messages: state.directMessages[dmId] || []
+        });
+    });
+
+    socket.on('dm:send', ({ targetSocketId, content }) => {
+        try {
+            const sender = state.onlineUsers.get(socket.id);
+            const recipient = state.onlineUsers.get(targetSocketId);
+            if (!sender || !recipient) {
+                return socket.emit('error:message', { message: 'User is no longer online.' });
+            }
+            if (!content || !content.trim()) return;
+
+            const dmId = getDmId(socket.id, targetSocketId);
+            if (!state.directMessages[dmId]) {
+                state.directMessages[dmId] = [];
+            }
+
+            const message = {
+                id: crypto.randomUUID(),
+                dmId,
+                fromId: sender.id,
+                toId: recipient.id,
+                author: {
+                    id: sender.id,
+                    username: sender.username
+                },
+                content: content.trim(),
+                timestamp: new Date().toISOString()
+            };
+
+            state.directMessages[dmId].push(message);
+            if (state.directMessages[dmId].length > 200) {
+                state.directMessages[dmId].shift();
+            }
+
+            // Send to both the recipient and the sender
+            io.to(recipient.id).emit('dm:new', { message, peerId: sender.id });
+            socket.emit('dm:new', { message, peerId: recipient.id });
+        } catch (error) {
+            console.error('[Socket Error] dm:send:', error);
+            socket.emit('error:message', { message: 'Failed to send private message.' });
+        }
     });
 
     // 5. Disconnect handling

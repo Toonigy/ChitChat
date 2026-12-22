@@ -52,7 +52,12 @@ const userAvatar = document.getElementById("user-avatar");
 const userName = document.getElementById("user-name");
 
 // Chat UI Elements
+const dmHomeBtn = document.getElementById("dm-home-btn");
+const serverHqBtn = document.getElementById("server-hq-btn");
+const sidebarTitleEl = document.getElementById("sidebar-title");
+const sidebarSectionLabelEl = document.getElementById("sidebar-section-label");
 const channelListEl = document.getElementById("channel-list");
+const dmSidebarListEl = document.getElementById("dm-sidebar-list");
 const currentChannelNameEl = document.getElementById("current-channel-name");
 const currentChannelTopicEl = document.getElementById("current-channel-topic");
 const messagesContainer = document.getElementById("messages-container");
@@ -72,6 +77,7 @@ let channels = [];
 let onlineUsers = [];
 let activeChannelId = "general";
 let activeDmUser = null; // { id, username } when viewing a DM
+let isDmView = false;
 const unreadDms = new Set(); // socketIds with unread DMs
 let typingTimeout = null;
 const typingUsers = new Set();
@@ -219,6 +225,56 @@ function renderChannels() {
     });
 }
 
+function renderDmSidebar() {
+    dmSidebarListEl.innerHTML = "";
+    const peers = onlineUsers.filter((u) => !socket || u.id !== socket.id);
+    if (peers.length === 0) {
+        const empty = document.createElement("li");
+        empty.className = "dm-empty-state";
+        empty.textContent = "No other users online right now.";
+        dmSidebarListEl.appendChild(empty);
+        return;
+    }
+
+    peers.forEach((u) => {
+        const isActive = activeDmUser && activeDmUser.id === u.id;
+        const hasUnread = unreadDms.has(u.id);
+
+        const li = document.createElement("li");
+        li.className = `channel-item ${isActive ? "active" : ""}`;
+        li.innerHTML = `
+            <span class="member-dot"></span>
+            <span class="member-name">${escapeHtml(u.username)}</span>
+            ${hasUnread ? '<span class="unread-badge" title="New private message"></span>' : ""}
+        `;
+        li.addEventListener("click", () => openDirectMessage(u));
+        dmSidebarListEl.appendChild(li);
+    });
+}
+
+function setSidebarView(dmMode) {
+    isDmView = dmMode;
+    dmHomeBtn.classList.toggle("active", dmMode);
+    serverHqBtn.classList.toggle("active", !dmMode);
+
+    if (dmMode) {
+        sidebarTitleEl.textContent = "Direct Messages";
+        sidebarSectionLabelEl.textContent = "CONVERSATIONS";
+        addChannelBtn.classList.add("hidden");
+        newChannelForm.classList.add("hidden");
+        channelListEl.classList.add("hidden");
+        dmSidebarListEl.classList.remove("hidden");
+        renderDmSidebar();
+    } else {
+        sidebarTitleEl.textContent = "ChitChat HQ";
+        sidebarSectionLabelEl.textContent = "TEXT CHANNELS";
+        addChannelBtn.classList.remove("hidden");
+        channelListEl.classList.remove("hidden");
+        dmSidebarListEl.classList.add("hidden");
+        renderChannels();
+    }
+}
+
 function renderOnlineUsers(users) {
     onlineUsers = users || [];
     onlineCountEl.textContent = onlineUsers.length;
@@ -242,17 +298,20 @@ function renderOnlineUsers(users) {
         }
         onlineUsersList.appendChild(li);
     });
+    if (isDmView) {
+        renderDmSidebar();
+    }
 }
 
 function openDirectMessage(user) {
     activeDmUser = user;
     unreadDms.delete(user.id);
+    setSidebarView(true);
     currentChannelNameEl.textContent = `@ ${user.username}`;
     currentChannelTopicEl.textContent = "Private direct message";
     messageInput.placeholder = `Message @${user.username}`;
     typingUsers.clear();
     updateTypingUI();
-    renderChannels();
     renderOnlineUsers(onlineUsers);
 
     if (socket) {
@@ -294,13 +353,13 @@ function escapeHtml(str) {
 function switchChannel(channelId) {
     activeDmUser = null;
     activeChannelId = channelId;
+    setSidebarView(false);
     const ch = channels.find((c) => c.id === channelId);
     currentChannelNameEl.textContent = ch ? ch.name : channelId;
     currentChannelTopicEl.textContent = ch?.topic || "";
     messageInput.placeholder = `Message #${ch ? ch.name : channelId}`;
     typingUsers.clear();
     updateTypingUI();
-    renderChannels();
     renderOnlineUsers(onlineUsers);
 
     if (socket) {
@@ -423,6 +482,19 @@ messageInput.addEventListener("input", () => {
     typingTimeout = setTimeout(() => {
         socket.emit("typing:stop", { channelId: activeChannelId });
     }, 1500);
+});
+
+// Server rail navigation
+dmHomeBtn.addEventListener("click", () => {
+    setSidebarView(true);
+    const firstPeer = onlineUsers.find((u) => !socket || u.id !== socket.id);
+    if (firstPeer && !activeDmUser) {
+        openDirectMessage(firstPeer);
+    }
+});
+
+serverHqBtn.addEventListener("click", () => {
+    switchChannel(activeChannelId || "general");
 });
 
 // Create Channel UI handlers

@@ -29,7 +29,8 @@ const googleProvider = new GoogleAuthProvider();
 
 // DOM Elements
 const authCard = document.getElementById("auth-card");
-const userCard = document.getElementById("user-card");
+const authWrapper = document.querySelector(".auth-wrapper");
+const chatApp = document.getElementById("chat-app");
 const authForm = document.getElementById("auth-form");
 const authTitle = document.getElementById("auth-title");
 const authSubtitle = document.getElementById("auth-subtitle");
@@ -46,13 +47,34 @@ const toggleModeBtn = document.getElementById("toggle-mode-btn");
 const statusBanner = document.getElementById("status-banner");
 const logoutBtn = document.getElementById("logout-btn");
 
-// User Dashboard Elements
+// User Dashboard / Bar Elements
 const userAvatar = document.getElementById("user-avatar");
 const userName = document.getElementById("user-name");
-const userEmail = document.getElementById("user-email");
-const userUid = document.getElementById("user-uid");
+
+// Chat UI Elements
+const channelListEl = document.getElementById("channel-list");
+const currentChannelNameEl = document.getElementById("current-channel-name");
+const currentChannelTopicEl = document.getElementById("current-channel-topic");
+const messagesContainer = document.getElementById("messages-container");
+const messageForm = document.getElementById("message-form");
+const messageInput = document.getElementById("message-input");
+const typingIndicator = document.getElementById("typing-indicator");
+const onlineUsersList = document.getElementById("online-users-list");
+const onlineCountEl = document.getElementById("online-count");
+const addChannelBtn = document.getElementById("add-channel-btn");
+const newChannelForm = document.getElementById("new-channel-form");
+const newChannelInput = document.getElementById("new-channel-input");
+const cancelChannelBtn = document.getElementById("cancel-channel-btn");
 
 let isSignupMode = false;
+let socket = null;
+let channels = [];
+let onlineUsers = [];
+let activeChannelId = "general";
+let activeDmUser = null; // { id, username } when viewing a DM
+const unreadDms = new Set(); // socketIds with unread DMs
+let typingTimeout = null;
+const typingUsers = new Set();
 
 /**
  * Show an error or success message in the status banner.
@@ -170,6 +192,10 @@ googleBtn.addEventListener("click", async () => {
 // Handle Sign Out
 logoutBtn.addEventListener("click", async () => {
     try {
+        if (socket) {
+            socket.disconnect();
+            socket = null;
+        }
         await signOut(auth);
         authForm.reset();
         clearMessage();
@@ -178,19 +204,276 @@ logoutBtn.addEventListener("click", async () => {
     }
 });
 
+// ==========================================
+// Chat UI Rendering & Socket.IO Logic
+// ==========================================
+function renderChannels() {
+    channelListEl.innerHTML = "";
+    channels.forEach((channel) => {
+        const li = document.createElement("li");
+        const isActive = !activeDmUser && channel.id === activeChannelId;
+        li.className = `channel-item ${isActive ? "active" : ""}`;
+        li.innerHTML = `<span>#</span> <span>${channel.name}</span>`;
+        li.addEventListener("click", () => switchChannel(channel.id));
+        channelListEl.appendChild(li);
+    });
+}
+
+function renderOnlineUsers(users) {
+    onlineUsers = users || [];
+    onlineCountEl.textContent = onlineUsers.length;
+    onlineUsersList.innerHTML = "";
+    onlineUsers.forEach((u) => {
+        const isMe = socket && u.id === socket.id;
+        const isActive = activeDmUser && activeDmUser.id === u.id;
+        const hasUnread = unreadDms.has(u.id);
+
+        const li = document.createElement("li");
+        li.className = `member-item ${!isMe ? "clickable" : ""} ${isActive ? "active" : ""}`;
+        li.title = isMe ? "That's you!" : `Message ${u.username}`;
+        li.innerHTML = `
+            <span class="member-dot"></span>
+            <span class="member-name">${escapeHtml(u.username)}${isMe ? " (you)" : ""}</span>
+            ${hasUnread ? '<span class="unread-badge" title="New private message"></span>' : ""}
+        `;
+
+        if (!isMe) {
+            li.addEventListener("click", () => openDirectMessage(u));
+        }
+        onlineUsersList.appendChild(li);
+    });
+}
+
+function openDirectMessage(user) {
+    activeDmUser = user;
+    unreadDms.delete(user.id);
+    currentChannelNameEl.textContent = `@ ${user.username}`;
+    currentChannelTopicEl.textContent = "Private direct message";
+    messageInput.placeholder = `Message @${user.username}`;
+    typingUsers.clear();
+    updateTypingUI();
+    renderChannels();
+    renderOnlineUsers(onlineUsers);
+
+    if (socket) {
+        socket.emit("dm:history", { targetSocketId: user.id });
+    }
+}
+
+function appendMessage(msg) {
+    const item = document.createElement("div");
+    item.className = "message-item";
+
+    const authorName = msg.author?.username || "System";
+    const isSystem = msg.author?.id === "system";
+    const initial = authorName.charAt(0).toUpperCase();
+    const time = msg.timestamp
+        ? new Date(msg.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        : "";
+
+    item.innerHTML = `
+        <div class="message-avatar ${isSystem ? "system" : ""}">${escapeHtml(initial)}</div>
+        <div class="message-body">
+            <div class="message-meta">
+                <span class="message-author">${escapeHtml(authorName)}</span>
+                <span class="message-time">${time}</span>
+            </div>
+            <div class="message-content">${escapeHtml(msg.content)}</div>
+        </div>
+    `;
+    messagesContainer.appendChild(item);
+    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+}
+
+function escapeHtml(str) {
+    const div = document.createElement("div");
+    div.textContent = str;
+    return div.innerHTML;
+}
+
+function switchChannel(channelId) {
+    activeDmUser = null;
+    activeChannelId = channelId;
+    const ch = channels.find((c) => c.id === channelId);
+    currentChannelNameEl.textContent = ch ? ch.name : channelId;
+    currentChannelTopicEl.textContent = ch?.topic || "";
+    messageInput.placeholder = `Message #${ch ? ch.name : channelId}`;
+    typingUsers.clear();
+    updateTypingUI();
+    renderChannels();
+    renderOnlineUsers(onlineUsers);
+
+    if (socket) {
+        socket.emit("channel:join", channelId);
+    }
+}
+
+function updateTypingUI() {
+    if (typingUsers.size === 0) {
+        typingIndicator.textContent = "";
+    } else if (typingUsers.size === 1) {
+        const [name] = typingUsers;
+        typingIndicator.textContent = `${name} is typing...`;
+    } else {
+        typingIndicator.textContent = `${Array.from(typingUsers).join(", ")} are typing...`;
+    }
+}
+
+function connectSocket(displayName) {
+    if (typeof io === "undefined") return;
+    if (socket) socket.disconnect();
+
+    socket = io();
+
+    socket.on("connect", () => {
+        socket.emit("user:join", { username: displayName });
+    });
+
+    socket.on("user:joined", (data) => {
+        channels = data.channels || [];
+        renderChannels();
+        renderOnlineUsers(data.onlineUsers || []);
+        switchChannel("general");
+    });
+
+    socket.on("channel:created", (newChannel) => {
+        if (!channels.some((c) => c.id === newChannel.id)) {
+            channels.push(newChannel);
+            renderChannels();
+        }
+    });
+
+    socket.on("channel:history", ({ channelId, messages }) => {
+        if (activeDmUser || channelId !== activeChannelId) return;
+        messagesContainer.innerHTML = "";
+        (messages || []).forEach(appendMessage);
+    });
+
+    socket.on("message:new", (message) => {
+        if (!activeDmUser && message.channelId === activeChannelId) {
+            appendMessage(message);
+        }
+    });
+
+    socket.on("dm:history", ({ targetSocketId, messages }) => {
+        if (!activeDmUser || activeDmUser.id !== targetSocketId) return;
+        messagesContainer.innerHTML = "";
+        if (!messages || messages.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "dm-empty-state";
+            empty.textContent = `This is the beginning of your direct message history with @${activeDmUser.username}.`;
+            messagesContainer.appendChild(empty);
+            return;
+        }
+        messages.forEach(appendMessage);
+    });
+
+    socket.on("dm:new", ({ message, peerId }) => {
+        if (activeDmUser && activeDmUser.id === peerId) {
+            const empty = messagesContainer.querySelector(".dm-empty-state");
+            if (empty) empty.remove();
+            appendMessage(message);
+        } else {
+            unreadDms.add(peerId);
+            renderOnlineUsers(onlineUsers);
+        }
+    });
+
+    socket.on("presence:update", (data) => {
+        const users = data.onlineUsers || [];
+        // If the person we're DMing went offline, return to #general
+        if (activeDmUser && !users.some((u) => u.id === activeDmUser.id)) {
+            switchChannel("general");
+            return;
+        }
+        renderOnlineUsers(users);
+    });
+
+    socket.on("typing:update", ({ channelId, user, isTyping }) => {
+        if (activeDmUser || channelId !== activeChannelId) return;
+        if (isTyping) {
+            typingUsers.add(user.username);
+        } else {
+            typingUsers.delete(user.username);
+        }
+        updateTypingUI();
+    });
+}
+
+// Sending messages
+messageForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const content = messageInput.value.trim();
+    if (!content || !socket) return;
+
+    if (activeDmUser) {
+        socket.emit("dm:send", { targetSocketId: activeDmUser.id, content });
+    } else {
+        socket.emit("message:send", { channelId: activeChannelId, content });
+        socket.emit("typing:stop", { channelId: activeChannelId });
+    }
+    messageInput.value = "";
+});
+
+// Typing indicator emitter
+messageInput.addEventListener("input", () => {
+    if (!socket || activeDmUser) return;
+    socket.emit("typing:start", { channelId: activeChannelId });
+    clearTimeout(typingTimeout);
+    typingTimeout = setTimeout(() => {
+        socket.emit("typing:stop", { channelId: activeChannelId });
+    }, 1500);
+});
+
+// Create Channel UI handlers
+addChannelBtn.addEventListener("click", () => {
+    newChannelForm.classList.remove("hidden");
+    newChannelInput.focus();
+});
+
+cancelChannelBtn.addEventListener("click", () => {
+    newChannelForm.classList.add("hidden");
+    newChannelInput.value = "";
+});
+
+newChannelForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = newChannelInput.value.trim();
+    if (!name) return;
+
+    try {
+        const res = await fetch("/api/channels", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name })
+        });
+        if (res.ok) {
+            const created = await res.json();
+            newChannelForm.classList.add("hidden");
+            newChannelInput.value = "";
+            switchChannel(created.id);
+        }
+    } catch (err) {
+        console.error("Failed to create channel:", err);
+    }
+});
+
 // Listen for auth state changes
 onAuthStateChanged(auth, (user) => {
     if (user) {
         const displayName = user.displayName || user.email?.split("@")[0] || "User";
         userName.textContent = displayName;
-        userEmail.textContent = user.email || "No email";
-        userUid.textContent = user.uid;
         userAvatar.textContent = displayName.charAt(0).toUpperCase();
 
-        authCard.classList.add("hidden");
-        userCard.classList.remove("hidden");
+        authWrapper.classList.add("hidden");
+        chatApp.classList.remove("hidden");
+        connectSocket(displayName);
     } else {
-        authCard.classList.remove("hidden");
-        userCard.classList.add("hidden");
+        if (socket) {
+            socket.disconnect();
+            socket = null;
+        }
+        chatApp.classList.add("hidden");
+        authWrapper.classList.remove("hidden");
     }
 });

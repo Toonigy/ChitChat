@@ -20,6 +20,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const crypto = require('crypto');
+const path = require('path');
 
 // Load environment variables if a .env file exists
 try {
@@ -47,6 +48,8 @@ const io = new Server(server, {
 // Middleware
 app.use(cors({ origin: CLIENT_ORIGIN }));
 app.use(express.json());
+// Serve static frontend files (index.html, styles.css, app.js) from the same folder
+app.use(express.static(__dirname));
 
 // Request logging middleware
 app.use((req, res, next) => {
@@ -84,6 +87,11 @@ const state = {
 // ==========================================
 // REST API Endpoints
 // ==========================================
+
+// Serve index.html on the root route
+app.get('/', (req, res) => {
+    res.sendFile(path.join(__dirname, 'index.html'));
+});
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
